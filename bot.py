@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import ipaddress
 import logging
 import os
@@ -42,7 +43,14 @@ MAX_REDIRECTS = 6
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac"}
-SKIP_SUFFIXES = (".part", ".ytdl", ".json", ".tmp")
+SKIP_SUFFIXES = (".part", ".ytdl", ".json", ".tmp", ".txt")
+
+# Лесенка качества: пробуем от лучшего к худшему, пока не влезем в лимит
+HEIGHT_LADDER = (720, 480, 360, 240)
+# Необязательные переменные окружения:
+#   COOKIES_B64 - cookies.txt в base64 (для YouTube и сайтов с входом)
+#   PROXY_URL   - прокси вида http://user:pass@host:port
+PROXY_URL = os.getenv("PROXY_URL")
 URL_RE = re.compile(r"https?://\S+")
 
 bot = Bot(token=TOKEN, session=AiohttpSession(timeout=300))
@@ -100,51 +108,95 @@ def safe_name(name):
     return name if name and "." in name else "downloaded_file"
 
 
+def load_cookies():
+    data = os.getenv("COOKIES_B64")
+    if not data:
+        return None
+
+    path = os.path.join(tempfile.gettempdir(), "cookies_master.txt")
+    with open(path, "wb") as file:
+        file.write(base64.b64decode(data))
+
+    log.info("Cookies загружены")
+    return path
+
+
+COOKIES_PATH = load_cookies()
+
+
 # --- Загрузчики --------------------------------------------------------------
 def download_with_ytdlp(url, folder):
     template = os.path.join(folder, "%(title).80s.%(ext)s")
+    cookies = None
 
-    command = [
-        "yt-dlp",
-        "--no-config",
-        "--force-ipv4",
-        "--no-playlist",
-        "--socket-timeout", "30",
-        "--retries", "3",
-        "--max-filesize", f"{MAX_MB}M",
-        "-f", f"b[filesize<{MAX_MB}M]/b[filesize_approx<{MAX_MB}M]/b",
-        "-o", template,
-        "--quiet",
-        "--no-warnings",
-        "--print", "after_move:%(title)s|||%(filepath)s",
-        "--",
-        url,
-    ]
+    if COOKIES_PATH:
+        # копия на каждый запуск, чтобы параллельные загрузки не дрались
+        cookies = os.path.join(folder, "cookies.txt")
+        shutil.copy(COOKIES_PATH, cookies)
 
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        timeout=YTDLP_TIMEOUT,
-    )
+    last_problem = "yt-dlp не получил файл"
 
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr[-500:])
+    for height in HEIGHT_LADDER:
+        for old in find_files(folder):
+            os.remove(old)
 
-    title, path = "Загрузка", None
+        command = [
+            "yt-dlp",
+            "--no-config",
+            "--force-ipv4",
+            "--no-playlist",
+            "--socket-timeout", "30",
+            "--retries", "3",
+            "--max-filesize", f"{MAX_MB}M",
+            "-f", f"bv*[height<=?{height}]+ba/b[height<=?{height}]",
+            "-S", "vcodec:h264,acodec:aac",
+            "--merge-output-format", "mp4",
+            "-o", template,
+            "--quiet",
+            "--no-warnings",
+            "--print", "after_move:%(title)s|||%(filepath)s",
+        ]
 
-    for line in reversed(result.stdout.splitlines()):
-        if "|||" in line:
-            title, path = line.split("|||", 1)
-            break
+        if cookies:
+            command += ["--cookies", cookies]
+        if PROXY_URL:
+            command += ["--proxy", PROXY_URL]
 
-    if not path or not os.path.isfile(path):
-        files = find_files(folder)
-        if not files:
-            raise RuntimeError("yt-dlp не получил файл")
-        path = files[0]
+        command += ["--", url]
 
-    return path, title.strip() or "Загрузка"
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=YTDLP_TIMEOUT,
+        )
+
+        if result.returncode != 0:
+            # настоящая ошибка (блок, вход, не поддерживается) - дальше нет смысла
+            raise RuntimeError(result.stderr[-800:])
+
+        title, path = "Загрузка", None
+
+        for line in reversed(result.stdout.splitlines()):
+            if "|||" in line:
+                title, path = line.split("|||", 1)
+                break
+
+        if not path or not os.path.isfile(path):
+            files = find_files(folder)
+            path = files[0] if files else None
+
+        if not path:
+            last_problem = f"не влезло в {MAX_MB} МБ на {height}p"
+            continue
+
+        if os.path.getsize(path) > MAX_SIZE:
+            last_problem = f"после склейки больше {MAX_MB} МБ на {height}p"
+            continue
+
+        return path, title.strip() or "Загрузка"
+
+    raise RuntimeError(last_problem)
 
 
 def download_with_gallery(url, folder):

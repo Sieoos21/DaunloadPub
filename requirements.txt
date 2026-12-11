@@ -1,5 +1,5 @@
 aiogram>=3.13
 requests>=2.32
 python-dotenv>=1.0
-yt-dlp
+yt-dlp[default]
 gallery-dl
